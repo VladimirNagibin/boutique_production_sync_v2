@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     FAILED_TTL: int = 60 * 30  # TTL для неудачных конвертаций
     CHUNK: int = 1024
     MAX_UPLOAD_BYTES: int = 50 * 1024 * 1024  # 50 MB
+    MAX_ROWS: int = 65_535
+    # Макс. строк данных на лист XLS (65536 строк вместе с заголовком)
     BASE_DIR: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     APP_LOG_LEVEL: str = Field(
         default="INFO",
