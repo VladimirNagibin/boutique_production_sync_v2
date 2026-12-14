@@ -137,19 +137,36 @@ def _split_rows(df: pd.DataFrame, file_id: str) -> list[pd.DataFrame]:
 
 
 def _write_workbook(output_file: str, sheets: list[pd.DataFrame]) -> None:
-    """Записывает части DataFrame на отдельные листы XLS."""
-    # pandas-stubs не знает движок xlwt в overload ExcelWriter
-    writer = pd.ExcelWriter(
-        output_file,
-        engine="xlwt",
-    )
-    with writer:
-        for sheet_number, chunk in enumerate(sheets, start=1):
-            chunk.to_excel(
-                writer,
-                sheet_name=f"Sheet{sheet_number}",
-                index=False,
-            )
+    """Записывает части DataFrame на отдельные листы XLS атомарно.
+
+    Файл пишется во временный путь и переносится в output_file только
+    после полного завершения записи, чтобы API не отдавал недописанный
+    файл при параллельном скачивании.
+    """
+    temp_output = f"{output_file}.part.xls"
+    try:
+        # pandas-stubs не знает движок xlwt в overload ExcelWriter
+        writer = pd.ExcelWriter(
+            temp_output,
+            engine="xlwt",
+        )
+        with writer:
+            for sheet_number, chunk in enumerate(sheets, start=1):
+                chunk.to_excel(
+                    writer,
+                    sheet_name=f"Sheet{sheet_number}",
+                    index=False,
+                )
+        os.replace(temp_output, output_file)
+    finally:
+        if os.path.exists(temp_output):
+            try:
+                os.remove(temp_output)
+            except OSError:
+                logger.exception(
+                    "Temporary output file cleanup failed",
+                    extra={"path": temp_output},
+                )
 
 
 def _log_stage_failure(

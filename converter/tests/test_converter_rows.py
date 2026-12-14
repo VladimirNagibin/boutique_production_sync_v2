@@ -1,9 +1,11 @@
 import logging
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
 
+from common.exceptions.processing import ExcelProcessingError
 from core.settings import settings
 from services.converter_files import (
     _split_rows,
@@ -68,6 +70,7 @@ async def test_conversion_writes_extra_sheets(
     output = tmp_path / "out" / file_id
     assert output.exists()
     assert output.stat().st_size > 0
+    assert list((tmp_path / "out").iterdir()) == [output]
     assert any(
         "Row limit exceeded" in r.getMessage()
         and getattr(r, "sheet_count", None) == 3
@@ -93,6 +96,31 @@ async def test_rows_within_limit_single_sheet(
     output = tmp_path / "out" / file_id
     assert output.exists()
     assert output.stat().st_size > 0
+    assert list((tmp_path / "out").iterdir()) == [output]
     assert not any(
         "Row limit exceeded" in r.getMessage() for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_failed_write_leaves_no_output_or_temp_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """При ошибке записи не остаётся выходного и временного файлов."""
+    file_id = "rows-fail-test"
+    _prepare(tmp_path, monkeypatch, file_id)
+    source = pd.DataFrame({"a": [1, 2, 3]})
+    monkeypatch.setattr(pd, "read_excel", lambda path: source)
+
+    def failing_to_excel(
+        self: pd.DataFrame, writer: Any, **kwargs: Any
+    ) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pd.DataFrame, "to_excel", failing_to_excel)
+
+    with pytest.raises(ExcelProcessingError):
+        await convert_xlsx_to_xls(file_id)
+
+    assert list((tmp_path / "out").iterdir()) == []
