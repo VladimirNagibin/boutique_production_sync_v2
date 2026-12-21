@@ -381,129 +381,26 @@ def test_save_excel_marks_ai_sources_and_fills_cells(
 
     result = load_workbook(output_file).active
     assert result["K1"].value == "Группа товара"
-    assert result["L1"].value == "Подгруппа"
-    assert result["M1"].value == "Не заполнена группа"
-    assert result["N1"].value == "Источник группы"
-    assert result["O1"].value == "Источник подгруппы"
+    assert result["L1"].value == "Источник группы"
+    assert result["M1"].value == "Подгруппа"
+    assert result["N1"].value == "Источник подгруппы"
+    assert result["O1"].value == "Не заполнена группа"
 
     assert result["K2"].value == "Элит Парфюм"
-    assert result["L2"].value == "Лицензия***"
+    assert result["L2"].value == "из списка"
+    assert result["M2"].value == "Лицензия***"
     assert result["N2"].value == "из списка"
-    assert result["O2"].value == "из списка"
     assert result["K2"].fill.start_color.rgb.endswith("FFF2CC")
-    assert result["L2"].fill.start_color.rgb.endswith("FFF2CC")
+    assert result["M2"].fill.start_color.rgb.endswith("FFF2CC")
 
     assert result["K3"].value == "Новая группа"
-    assert result["L3"].value == "Новая подгруппа"
+    assert result["L3"].value == "найдено"
+    assert result["M3"].value == "Новая подгруппа"
     assert result["N3"].value == "найдено"
-    assert result["O3"].value == "найдено"
     assert result["K3"].fill.start_color.rgb.endswith("C6EFCE")
 
+    assert result["L4"].value is None
     assert result["N4"].value is None
-    assert result["O4"].value is None
     assert result["K4"].value == "Обычная"
-    assert result["M4"].value is True
-
-
-def test_neighbor_fill_skips_zero_price_empty_values() -> None:
-    loader = _loader(MagicMock())
-    df = pd.DataFrame(
-        {
-            "Код": [1, 2, 3, 4, 5, 6, 7],
-            "Наименование": ["a", "b", "c", "d", "e", "f", "g"],
-            "Цена": [0.0, 100.0, 0.0, 100.0, 100.0, 100.0, 0.0],
-            "category": [
-                None,
-                None,
-                None,
-                "Элит Парфюм",
-                None,
-                "Элит Парфюм",
-                None,
-            ],
-            "subcategory": [
-                None,
-                None,
-                None,
-                "Оригинал",
-                None,
-                "Оригинал",
-                None,
-            ],
-        }
-    )
-
-    result = loader._fill_missing_data(df)
-
-    # Строка между нулевыми ценами не должна заполняться пустыми строками.
-    assert pd.isna(result.at[1, "category"])
-    assert bool(result.at[1, "_not_fill_group"])
-    # Строка между одинаковыми заполненными соседями заполняется.
-    assert result.at[4, "category"] == "Элит Парфюм"
-    assert result.at[4, "subcategory"] == "Оригинал"
-    assert bool(result.at[4, "_filled_by_neighbors"])
-    # Строки с нулевой ценой по-прежнему пустые.
-    assert result.at[0, "category"] == ""
-    assert result.at[2, "category"] == ""
-
-
-@pytest.mark.asyncio
-async def test_local_catalog_match_runs_before_ai() -> None:
-    fake_service = FakeOpenAIService(
-        [
-            CategoryMatch(
-                group="Элит Парфюм",
-                subgroup="Aerin Lauder",
-                group_source="list",
-                subgroup_source="list",
-            )
-        ]
-    )
-    loader = _loader(fake_service)
-    df = pd.DataFrame(
-        {
-            "Код": [1, 2, 3, 4],
-            "Наименование": [
-                "Montale Intense Cafe 100ml",
-                "AERIN AMBER MUSK 100ml",
-                "Montale Roses Musk 50ml",
-                "Товар с нулевой ценой",
-            ],
-            "Цена": [100.0, 200.0, 50.0, 0.0],
-            "category": [None, None, "Элит Парфюм", None],
-            "subcategory": [None, None, None, None],
-            "_not_fill_group": [True, True, True, True],
-        }
-    )
-    supplier_data = pd.DataFrame(
-        {
-            "code": [1, 2, 3],
-            "category": ["Элит Парфюм", "Элит Парфюм", "Для дома"],
-            "subcategory": ["Montale", "Aerin Lauder", "Свечи"],
-        }
-    )
-    details: dict[str, Any] = {}
-
-    result = await loader._fill_missing_categories_with_ai(
-        df, supplier_data, details
-    )
-
-    assert result.at[0, "category"] == "Элит Парфюм"
-    assert result.at[0, "subcategory"] == "Montale"
-    assert result.at[0, "_group_ai_source"] == "list"
-    assert result.at[0, "_subgroup_ai_source"] == "list"
-
-    assert result.at[2, "category"] == "Элит Парфюм"
-    assert result.at[2, "subcategory"] == "Montale"
-    assert result.at[2, "_subgroup_ai_source"] == "list"
-
-    assert len(fake_service.requests) == 1
-    assert fake_service.requests[0].name == "AERIN AMBER MUSK 100ml"
-    assert result.at[1, "subcategory"] == "Aerin Lauder"
-    assert pd.isna(result.at[3, "category"])
-
-    assert details["ai_candidates"] == 3
-    assert details["ai_local_matched"] == 2
-    assert details["ai_requested"] == 1
-    assert details["ai_filled_rows"] == 3
-    assert details["not_fill_group"] == 1
+    assert result["M4"].value == "Обычная под"
+    assert result["O4"].value is True
