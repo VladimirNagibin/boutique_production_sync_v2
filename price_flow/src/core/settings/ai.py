@@ -18,7 +18,9 @@ DEFAULT_OPENAI_TEMPERATURE = 0.1
 DEFAULT_OPENAI_MAX_TOKENS = 2000
 DEFAULT_OPENAI_CACHE_TTL = 60 * 60 * 24 * 14  # 14 дней
 DEFAULT_OPENAI_MAX_CONCURRENCY = 5
-DEFAULT_OPENAI_BATCH_SIZE = 20
+DEFAULT_OPENAI_BATCH_SIZE = 3
+DEFAULT_OPENAI_WEB_SEARCH_ENABLED = True
+DEFAULT_OPENAI_WEB_SEARCH_MODEL = "deepseek-flash"
 
 
 class AISettings(BaseSettings):
@@ -65,6 +67,17 @@ class AISettings(BaseSettings):
         default=DEFAULT_OPENAI_BATCH_SIZE,
         gt=0,
         description="Number of products per AI request",
+    )
+    openai_web_search_enabled: bool = Field(
+        default=DEFAULT_OPENAI_WEB_SEARCH_ENABLED,
+        description=(
+            "Use DeepSeek server-side web search tool to determine product "
+            "brand before choosing a category"
+        ),
+    )
+    openai_web_search_model: str = Field(
+        default=DEFAULT_OPENAI_WEB_SEARCH_MODEL,
+        description="Model used for requests with DeepSeek web search tool",
     )
 
     model_config = SettingsConfigDict(

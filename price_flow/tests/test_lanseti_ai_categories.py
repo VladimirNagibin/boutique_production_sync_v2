@@ -277,6 +277,7 @@ async def test_open_ai_service_resolves_list_and_found_values() -> None:
         mock_mode=False,
         batch_size=10,
         model="test-model",
+        web_search_enabled=False,
     )
     fake_client = FakeClient(json.dumps(response, ensure_ascii=False))
     service._client = fake_client  # type: ignore[assignment]
@@ -320,6 +321,143 @@ async def test_open_ai_service_resolves_list_and_found_values() -> None:
     matches_again = await service.classify_products(requests, catalog)
     assert len(fake_client.completions.calls) == 1
     assert matches_again == matches
+
+
+@pytest.mark.asyncio
+async def test_open_ai_service_uses_deepseek_web_search_tool() -> None:
+    response = {
+        "items": [
+            {
+                "id": 0,
+                "group": "Элит Парфюм",
+                "subgroup": "",
+                "group_suggestion": None,
+                "subgroup_suggestion": "1907 Perfumes",
+            }
+        ]
+    }
+    service = OpenAIService(
+        api_key="test-key",
+        mock_mode=False,
+        batch_size=10,
+        model="test-model",
+        web_search_enabled=True,
+        web_search_model="deepseek-flash",
+    )
+    content = f"```json\n{json.dumps(response, ensure_ascii=False)}\n```"
+    fake_client = FakeClient(content)
+    service._client = fake_client  # type: ignore[assignment]
+
+    catalog = {"Элит Парфюм": ["1907", "Byredo"]}
+    requests = [CategoryRequest(id=0, name="Товар 0")]
+
+    matches = await service.classify_products(requests, catalog)
+
+    assert matches[0].group == "Элит Парфюм"
+    assert matches[0].subgroup == "1907"
+    assert matches[0].group_source == "list"
+    assert matches[0].subgroup_source == "list"
+
+    assert len(fake_client.completions.calls) == 1
+    call = fake_client.completions.calls[0]
+    assert call["model"] == "deepseek-flash"
+    assert "response_format" not in call
+    assert call["extra_body"] == {"tools": [{"type": "deepseek_web_search"}]}
+    assert call["max_tokens"] >= 6000
+
+
+@pytest.mark.asyncio
+async def test_open_ai_service_local_brand_match() -> None:
+    service = OpenAIService(mock_mode=True)
+    catalog = {
+        "Элит Парфюм": [
+            "1907",
+            "Byredo",
+            "12 Parfumeurs Francais",
+            "Thierry Mugler",
+            "Stephanie de Bruijn - Parfum s",
+        ]
+    }
+    requests = [
+        CategoryRequest(id=0, name="1907 CEDAR BLUE lady 100ml edp"),
+        CategoryRequest(
+            id=1, name="BYREDO BAL D'AFRIQUE ABSOLU lady 100ml edp"
+        ),
+        CategoryRequest(
+            id=2, name="12 PARFUMEURS FRANCAIS AMBOISE lady 100ml"
+        ),
+        CategoryRequest(id=3, name="Неизвестный товар"),
+        CategoryRequest(id=4, name="THERRY MUGLER ANGEL lady 50ml edp TESTER"),
+        CategoryRequest(
+            id=5,
+            name="STEPHANIE DE BRUIJ FLAMENCO COUTURE lady 100ml edp",
+        ),
+    ]
+
+    matches = await service.classify_products(requests, catalog)
+
+    assert [m.subgroup for m in matches[:3]] == [
+        "1907",
+        "Byredo",
+        "12 Parfumeurs Francais",
+    ]
+    assert matches[4].subgroup == "Thierry Mugler"
+    assert matches[5].subgroup == "Stephanie de Bruijn - Parfum s"
+    assert all(m.group_source == "list" for m in matches if m.group)
+    assert all(m.subgroup_source == "list" for m in matches if m.group)
+    assert matches[3].group == ""
+    assert matches[3].subgroup == ""
+
+
+@pytest.mark.asyncio
+async def test_open_ai_service_matches_catalog_with_accents_and_typos() -> (
+    None
+):
+    response = {
+        "items": [
+            {
+                "id": 0,
+                "group": "Элит Парфюм",
+                "subgroup": "",
+                "group_suggestion": None,
+                "subgroup_suggestion": "Stéphanie de Bruijn",
+            },
+            {
+                "id": 1,
+                "group": "Элит Парфюм",
+                "subgroup": "",
+                "group_suggestion": None,
+                "subgroup_suggestion": "Ralph Lauren",
+            },
+        ]
+    }
+    service = OpenAIService(
+        api_key="test-key",
+        mock_mode=False,
+        batch_size=10,
+        web_search_enabled=False,
+    )
+    fake_client = FakeClient(json.dumps(response, ensure_ascii=False))
+    service._client = fake_client  # type: ignore[assignment]
+    catalog = {
+        "Элит Парфюм": [
+            "Stephanie de Bruijn - Parfum s",
+            "Ralfh Lauren",
+        ]
+    }
+
+    matches = await service.classify_products(
+        [
+            CategoryRequest(id=0, name="Товар 0"),
+            CategoryRequest(id=1, name="Товар 1"),
+        ],
+        catalog,
+    )
+
+    assert matches[0].subgroup == "Stephanie de Bruijn - Parfum s"
+    assert matches[0].subgroup_source == "list"
+    assert matches[1].subgroup == "Ralfh Lauren"
+    assert matches[1].subgroup_source == "list"
 
 
 @pytest.mark.asyncio

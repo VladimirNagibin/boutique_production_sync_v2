@@ -11,8 +11,11 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import json
+import re
+import unicodedata
 
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -59,6 +62,8 @@ class OpenAIService:
         batch_size: int | None = None,
         max_concurrency: int | None = None,
         mock_mode: bool | None = None,
+        web_search_enabled: bool | None = None,
+        web_search_model: str | None = None,
     ) -> None:
         """
         Инициализация сервиса OpenAI.
@@ -74,6 +79,8 @@ class OpenAIService:
             batch_size: Количество товаров в одном запросе.
             max_concurrency: Максимум параллельных запросов.
             mock_mode: Режим без реальных вызовов API.
+            web_search_enabled: Использовать веб-поиск DeepSeek для брендов.
+            web_search_model: Модель для запросов с веб-поиском.
         """
         ai_settings = settings.ai
         self.redis_client = redis_client
@@ -102,6 +109,16 @@ class OpenAIService:
         self.mock_mode = (
             ai_settings.openai_mock_mode if mock_mode is None else mock_mode
         )
+        self.web_search_enabled = (
+            ai_settings.openai_web_search_enabled
+            if web_search_enabled is None
+            else web_search_enabled
+        )
+        self.web_search_model = (
+            ai_settings.openai_web_search_model
+            if web_search_model is None
+            else web_search_model
+        )
         self._memory_cache: dict[str, CategoryMatch] = {}
         self._client: OpenAI | None = None
 
@@ -117,6 +134,8 @@ class OpenAIService:
                 "temperature": self.temperature,
                 "mock_mode": self.mock_mode,
                 "batch_size": self.batch_size,
+                "web_search_enabled": self.web_search_enabled,
+                "web_search_model": self.web_search_model,
             },
         )
 
@@ -133,6 +152,11 @@ class OpenAIService:
     def _norm(value: str) -> str:
         """Нормализует строку для сравнения значений каталога."""
         normalized = value.strip().lower().replace("ё", "е")
+        normalized = unicodedata.normalize("NFKD", normalized)
+        normalized = "".join(
+            char for char in normalized if not unicodedata.combining(char)
+        )
+        normalized = re.sub(r"[^\w\s]+", " ", normalized)
         return " ".join(normalized.split())
 
     @staticmethod
@@ -156,7 +180,7 @@ class OpenAIService:
             f"{request.current_subgroup or ''}|{catalog_hash}"
         )
         digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        return f"openai:category:{digest}"
+        return f"openai:category:v3:{digest}"
 
     @staticmethod
     def _build_catalog_lookup(
@@ -183,7 +207,12 @@ class OpenAIService:
 
     @staticmethod
     def _format_catalog(catalog: dict[str, list[str]]) -> str:
-        """Форматирует справочник валидных категорий для промпта."""
+        """Форматирует справочник валидных категорий для промпта.
+
+        Крупные группы (например, «Элит Парфюм» с тысячами брендов) не
+        перечисляются целиком: модель определяет бренд, а соответствие
+        бренда валидной подгруппе проверяется локально.
+        """
         lines: list[str] = []
         for category in sorted(catalog):
             subcategories = sorted(
@@ -191,8 +220,188 @@ class OpenAIService:
             )
             if not subcategories:
                 continue
-            lines.append(f"{category}: {'; '.join(subcategories)}")
+            if len(subcategories) <= 30:
+                lines.append(f"{category}: {'; '.join(subcategories)}")
+            else:
+                lines.append(
+                    f"{category}: подгруппа = бренд "
+                    f"({len(subcategories)} брендов; "
+                    "проверяются автоматически)"
+                )
         return "\n".join(lines)
+
+    @staticmethod
+    def _build_brand_index(
+        catalog: dict[str, list[str]],
+    ) -> dict[str, list[tuple[str, str, str]]]:
+        """Строит индекс валидных брендов по первому слову."""
+        index: dict[str, list[tuple[str, str, str]]] = {}
+        seen: set[tuple[str, str, str]] = set()
+        for category, subcategories in catalog.items():
+            for subcategory in subcategories:
+                name = subcategory.strip()
+                aliases = [name]
+                if " - " in name:
+                    aliases.append(name.split(" - ", 1)[0].strip())
+                for alias in aliases:
+                    brand_norm = OpenAIService._norm(alias)
+                    if len(brand_norm) < 3:
+                        continue
+                    key = (brand_norm, category, name)
+                    if brand_norm in {"fake", "no", "you"}:
+                        continue
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    first_token = brand_norm.split(" ", 1)[0]
+                    index.setdefault(first_token, []).append(key)
+        for entries in index.values():
+            entries.sort(key=lambda item: len(item[0]), reverse=True)
+        return index
+
+    def _match_local_brand(
+        self,
+        request: CategoryRequest,
+        brand_index: dict[str, list[tuple[str, str, str]]],
+    ) -> CategoryMatch | None:
+        """Ищет валидный бренд из каталога в начале наименования."""
+        name_norm = self._norm(request.name)
+        if not name_norm:
+            return None
+        wanted_group = (
+            self._norm(request.current_group) if request.current_group else ""
+        )
+        name_tokens = name_norm.split()
+
+        first_token = name_tokens[0]
+        candidate_keys = [first_token]
+        for known_token in brand_index:
+            if known_token == first_token:
+                continue
+            if known_token[:1] != first_token[:1]:
+                continue
+            if abs(len(known_token) - len(first_token)) > 1:
+                continue
+            if (
+                difflib.SequenceMatcher(None, first_token, known_token).ratio()
+                >= 0.8
+            ):
+                candidate_keys.append(known_token)
+
+        matches: list[tuple[int, str, str, str]] = []
+        for key in candidate_keys:
+            for brand_norm, category, subgroup in brand_index.get(key, []):
+                if wanted_group and self._norm(category) != wanted_group:
+                    continue
+                brand_tokens = brand_norm.split()
+                token_count = len(brand_tokens)
+                if len(name_tokens) < token_count:
+                    continue
+                title_prefix = " ".join(name_tokens[:token_count])
+                if title_prefix == brand_norm:
+                    score = 1000 + len(brand_norm)
+                else:
+                    ratio = difflib.SequenceMatcher(
+                        None, title_prefix, brand_norm
+                    ).ratio()
+                    if ratio < 0.84 or len(brand_tokens) < 2:
+                        continue
+                    score = int(ratio * 100)
+                matches.append((score, brand_norm, category, subgroup))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+        _, _, category, subgroup = matches[0]
+        return CategoryMatch(
+            group=category,
+            subgroup=subgroup,
+            group_source="list",
+            subgroup_source="list",
+        )
+
+    def _match_subgroup_in_map(
+        self,
+        candidate: str,
+        subcategory_map: dict[str, tuple[str, str]],
+    ) -> str | None:
+        """Ищет подгруппу в каталоге (точно, по префиксу/токенам/опечатке)."""
+        norm = self._norm(candidate)
+        if not norm:
+            return None
+        if norm in subcategory_map:
+            return subcategory_map[norm][1]
+        if len(norm) < 3:
+            return None
+
+        tokens = set(norm.split())
+        best: tuple[int, str] | None = None
+        fuzzy_keys: list[str] = []
+        for key, (_, subcategory_name) in subcategory_map.items():
+            if len(key) < 3:
+                continue
+            score = 0
+            if norm.startswith(key + " ") or key.startswith(norm + " "):
+                score = 800 + len(key)
+            else:
+                key_tokens = set(key.split())
+                if tokens and (
+                    tokens.issubset(key_tokens) or key_tokens.issubset(tokens)
+                ):
+                    score = 600 + int(
+                        len(tokens & key_tokens)
+                        / max(len(tokens | key_tokens), 1)
+                        * 100
+                    )
+                elif key[:1] == norm[:1]:
+                    fuzzy_keys.append(key)
+            if score and (best is None or score > best[0]):
+                best = (score, subcategory_name)
+
+        if best is not None:
+            return best[1]
+
+        for key in fuzzy_keys:
+            if abs(len(key) - len(norm)) > max(3, len(norm) // 3):
+                continue
+            ratio = difflib.SequenceMatcher(None, norm, key).ratio()
+            if ratio >= 0.84:
+                score = int(ratio * 400)
+                if best is None or score > best[0]:
+                    best = (score, subcategory_map[key][1])
+        return best[1] if best is not None else None
+
+    def _find_catalog_pair(
+        self,
+        candidate: str,
+        lookup: CatalogLookup,
+    ) -> tuple[str, str] | None:
+        """Ищет пару группа/подгруппа по подгруппе во всём каталоге."""
+        categories, subcategories = lookup
+        norm = self._norm(candidate)
+        if not norm:
+            return None
+        for category_norm, sub_map in subcategories.items():
+            if norm in sub_map:
+                return categories[category_norm], sub_map[norm][1]
+        if len(norm) < 3:
+            return None
+        best: tuple[int, str, str] | None = None
+        for category_norm, sub_map in subcategories.items():
+            matched = self._match_subgroup_in_map(candidate, sub_map)
+            if matched is None:
+                continue
+            for key, (_, sub_name) in sub_map.items():
+                if sub_name == matched:
+                    if best is None or len(key) > best[0]:
+                        best = (
+                            len(key),
+                            categories[category_norm],
+                            sub_name,
+                        )
+                    break
+        if best is None:
+            return None
+        return best[1], best[2]
 
     def _resolve_match(
         self,
@@ -234,21 +443,35 @@ class OpenAIService:
             if group_source == "list"
             else {}
         )
-        subgroup_norm = self._norm(subgroup_raw)
-        if subgroup_norm and subgroup_norm in subcategory_map:
-            _, chosen_subgroup = subcategory_map[subgroup_norm]
-            subgroup_source = "list"
-        elif subgroup_suggestion:
-            suggestion_norm = self._norm(subgroup_suggestion)
-            if suggestion_norm in subcategory_map:
-                _, chosen_subgroup = subcategory_map[suggestion_norm]
+
+        candidates = [c for c in (subgroup_raw, subgroup_suggestion) if c]
+        for candidate in candidates:
+            matched = (
+                self._match_subgroup_in_map(candidate, subcategory_map)
+                if subcategory_map
+                else None
+            )
+            if matched:
+                chosen_subgroup = matched
                 subgroup_source = "list"
-            else:
+                break
+
+        if not chosen_subgroup:
+            for candidate in candidates:
+                pair = self._find_catalog_pair(candidate, lookup)
+                if pair:
+                    chosen_group, chosen_subgroup = pair
+                    group_source = "list"
+                    subgroup_source = "list"
+                    break
+
+        if not chosen_subgroup:
+            if subgroup_suggestion:
                 chosen_subgroup = subgroup_suggestion
                 subgroup_source = "found"
-        elif subgroup_raw:
-            chosen_subgroup = subgroup_raw
-            subgroup_source = "found"
+            elif subgroup_raw:
+                chosen_subgroup = subgroup_raw
+                subgroup_source = "found"
 
         return CategoryMatch(
             group=chosen_group,
@@ -256,6 +479,25 @@ class OpenAIService:
             group_source=group_source,
             subgroup_source=subgroup_source,
         )
+
+    @staticmethod
+    def _extract_json_object(response_content: str) -> Any:
+        """Извлекает JSON-объект из ответа модели (в т.ч. в ```-блоке)."""
+        content = response_content.strip()
+        if content.startswith("```"):
+            content = content[3:].strip()
+            if content.lower().startswith("json"):
+                content = content[4:].strip()
+            if content.endswith("```"):
+                content = content[:-3].strip()
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            start = content.find("{")
+            end = content.rfind("}")
+            if start != -1 and end > start:
+                return json.loads(content[start : end + 1])
+            raise
 
     def _parse_api_response(
         self,
@@ -265,7 +507,7 @@ class OpenAIService:
     ) -> list[CategoryMatch]:
         """Парсит и валидирует ответ модели."""
         try:
-            data = json.loads(response_content)
+            data = self._extract_json_object(response_content)
         except json.JSONDecodeError as error:
             logger.exception(
                 "Failed to parse OpenAI category response as JSON",
@@ -392,13 +634,20 @@ class OpenAIService:
 
         catalog_text = self._format_catalog(catalog)
         lookup = self._build_catalog_lookup(catalog)
+        brand_index = self._build_brand_index(catalog)
         catalog_hash = hashlib.sha256(catalog_text.encode("utf-8")).hexdigest()
 
         results: list[CategoryMatch | None] = [None] * len(requests)
         pending: list[int] = []
         keys: dict[int, str] = {}
+        local_matched = 0
 
         for position, request in enumerate(requests):
+            local_match = self._match_local_brand(request, brand_index)
+            if local_match is not None:
+                results[position] = local_match
+                local_matched += 1
+                continue
             key = self._generate_cache_key(request, catalog_hash)
             keys[position] = key
             cached = await self._get_cached(key)
@@ -406,6 +655,15 @@ class OpenAIService:
                 results[position] = cached
             else:
                 pending.append(position)
+
+        if local_matched:
+            logger.info(
+                "OpenAI category local catalog matches",
+                extra={
+                    "local_matched": local_matched,
+                    "total_requests": len(requests),
+                },
+            )
 
         if pending:
             if self.mock_mode:
@@ -480,6 +738,29 @@ class OpenAIService:
             *(process_batch(positions) for positions in batches)
         )
 
+    def _call_ai_api(
+        self,
+        messages: Any,
+        use_web_search: bool,
+    ) -> Any:
+        """Выполняет запрос к API с веб-поиском или без него."""
+        client = self._get_client()
+        if use_web_search:
+            return client.chat.completions.create(
+                model=self.web_search_model or self.model,
+                messages=messages,
+                temperature=self.temperature,
+                max_tokens=max(self.max_tokens, 6000),
+                extra_body={"tools": [{"type": "deepseek_web_search"}]},
+            )
+        return client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+            response_format={"type": "json_object"},
+        )
+
     def _call_openai_api(
         self,
         requests: list[CategoryRequest],
@@ -490,25 +771,40 @@ class OpenAIService:
         if not requests:
             return []
 
+        use_web_search = self.web_search_enabled
         logger.info(
             "Starting OpenAI category match API call",
             extra={
                 "items_count": len(requests),
-                "model": self.model,
+                "model": (
+                    self.web_search_model or self.model
+                    if use_web_search
+                    else self.model
+                ),
+                "web_search_enabled": use_web_search,
             },
         )
         try:
             user_prompt = self._build_user_prompt(requests, catalog_text)
-            response = self._get_client().chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": self._get_system_prompt()},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-                response_format={"type": "json_object"},
-            )
+            messages = [
+                {"role": "system", "content": self._get_system_prompt()},
+                {"role": "user", "content": user_prompt},
+            ]
+            try:
+                response = self._call_ai_api(messages, use_web_search)
+            except APIError as error:
+                status_code = getattr(error, "status_code", None)
+                if use_web_search and status_code in {400, 404, 422}:
+                    logger.warning(
+                        "Web search request rejected, retrying without it",
+                        extra={
+                            "status_code": status_code,
+                            "error_type": type(error).__name__,
+                        },
+                    )
+                    response = self._call_ai_api(messages, False)
+                else:
+                    raise
             response_content = response.choices[0].message.content
             if not response_content:
                 message = "Empty response from OpenAI API"
@@ -535,24 +831,34 @@ class OpenAIService:
         return (
             "Ты эксперт по каталогизации товаров (парфюмерия, косметика, "
             "бытовая химия и др.).\n"
-            "Твоя задача — определить группу (категорию) и подгруппу товара "
-            "по его названию и артикулу.\n"
+            "Твоя задача — определить бренд (марку/производителя), группу "
+            "(категорию) и подгруппу товара по его названию и артикулу.\n"
             "Правила:\n"
-            "1. В запросе передан список ВАЛИДНЫХ групп и подгрупп из базы "
-            "данных.\n"
-            "2. СНАЧАЛА попытайся подобрать подходящую пару из этого списка. "
-            "Если подходящая пара найдена — верни ТОЧНЫЕ названия из списка "
-            "в полях 'group' и 'subgroup', а 'group_suggestion' и "
-            "'subgroup_suggestion' оставь null.\n"
-            "3. Если подходящей пары в списке НЕТ — опираясь на свои знания "
-            "(аналог поиска в интернете), предложи логичные названия группы "
-            "и подгруппы в полях 'group_suggestion' и 'subgroup_suggestion', "
-            "а 'group' и 'subgroup' оставь пустыми ''.\n"
-            "4. Если для товара указаны текущие группа/подгруппа — сохрани "
-            "их и подбери недостающую часть. Для текущей группы выбирай "
-            "подгруппу из валидного списка этой группы, если она есть.\n"
-            "5. Не придумывай новые значения, если подходящая пара есть "
-            "в списке.\n"
+            "1. Сначала определи официальный бренд товара. Если доступен "
+            "веб-поиск (deepseek_web_search), обязательно используй его, "
+            "когда бренд не очевиден из названия. Не путай бренд с названием "
+            "аромата или линейки (например, GREEN TEA LYCHEE LIME — это "
+            "Elizabeth Arden, а CEDAR BLUE — 1907).\n"
+            "2. Группа должна быть СТРОГО из списка валидных групп. Не "
+            "придумывай новые группы: для парфюмерии это обычно "
+            "«Элит Парфюм».\n"
+            "3. Если в списке для группы перечислены подгруппы — выбери "
+            "подходящую подгруппу ТОЧНЫМ значением из списка в поле "
+            "'subgroup'.\n"
+            "4. Если у группы указано 'подгруппа = бренд', верни точное имя "
+            "этой группы в 'group', пустую строку '' в 'subgroup' и "
+            "официальное название бренда в 'subgroup_suggestion' (без слов "
+            "ПАРФЮМ, PERFUME, PARFUM, EDT и т.п.).\n"
+            "5. Поле 'group_suggestion' оставляй null, если подходящая "
+            "группа есть в списке.\n"
+            "6. Каждый товар обрабатывай независимо: не копируй бренд из "
+            "соседних товаров. Название аромата может совпадать с названием "
+            "другого бренда — проверяй через веб-поиск, какой бренд выпустил "
+            "именно этот аромат.\n"
+            "7. Указывай полное официальное название бренда, включая слова "
+            "Fragrances, Parfums, Perfume и т.п., если они являются частью "
+            "бренда.\n"
+            "8. Не добавляй пояснения и markdown — только JSON-объект.\n"
             "Верни строго JSON-объект:\n"
             '{"items": [{"id": 0, "group": "", "subgroup": "", '
             '"group_suggestion": null, "subgroup_suggestion": null}]}'
@@ -577,12 +883,15 @@ class OpenAIService:
         items_json = json.dumps(items, ensure_ascii=False)
         return (
             "СПИСОК ВАЛИДНЫХ ГРУПП И ПОДГРУПП "
-            "(формат 'Группа: подгруппа1; подгруппа2'):\n"
+            "(формат 'Группа: подгруппа1; подгруппа2' или "
+            "'Группа: подгруппа = бренд (N брендов)'):\n"
             f"{catalog_text}\n\n"
             "ТОВАРЫ ДЛЯ КЛАССИФИКАЦИИ:\n"
             f"{items_json}\n\n"
-            "Для каждого товара верни точные значения из списка, если "
-            "подходящая пара найдена, иначе предложи новые значения. "
+            "Для каждого товара определи бренд отдельно (используй "
+            "веб-поиск при необходимости, не переноси бренд с других "
+            "товаров), выбери валидную группу из списка; для группы "
+            "'подгруппа = бренд' укажи бренд в 'subgroup_suggestion'. "
             "Сохрани id каждого товара без изменений."
         )
 
