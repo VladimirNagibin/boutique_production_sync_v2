@@ -62,6 +62,7 @@ repos:
           - httpx
           - aiofiles
           - python-json-logger>=4.1.0
+          - openai>=2.0
 
       - id: mypy
         name: mypy-converter

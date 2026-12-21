@@ -30,6 +30,7 @@ dependencies = [
     "alembic>=1.18.4",
     "python-jose>=3.5.0",
     "itsdangerous>=2.2.0",
+    "openai>=2.0.0",
 ]
 
 [dependency-groups]
