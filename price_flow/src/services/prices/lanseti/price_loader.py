@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import Message
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, cast
+from typing import Annotated, Any, ClassVar
 
 import pandas as pd
 import requests
@@ -19,7 +19,6 @@ from fastapi import Depends
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from openpyxl import load_workbook
-from openpyxl.styles import PatternFill
 from openpyxl.utils import get_column_letter
 
 from common.exceptions.app_exceptions import (
@@ -41,12 +40,7 @@ from repositories.supplier_product_codes_repo import (
     get_supplier_product_codes_repo,
 )
 from schemas.converter_schemas import UploadResult
-from schemas.open_ai_schemas import CategoryRequest
 from services.converter import FileUploader, get_file_uploader
-from services.open_ai_services import (
-    OpenAIService,
-    get_open_ai_service,
-)
 
 
 logger = get_logger(__name__)
@@ -68,14 +62,6 @@ class PriceLoader:
         "Нал основной прайс на элитку KZ",
         "Нал миниатюры дезодоранты тестеры основной прайс на элитку",
     )
-    AI_SOURCE_LABELS: ClassVar[dict[str, str]] = {
-        "list": "из списка",
-        "found": "найдено",
-    }
-    AI_SOURCE_FILLS: ClassVar[dict[str, str]] = {
-        "list": "FFF2CC",
-        "found": "C6EFCE",
-    }
 
     # Правила для автоматического заполнения
     PRODUCT_NAME_RULES: ClassVar[
@@ -117,7 +103,6 @@ class PriceLoader:
         settings: Any,
         supplier_codes_repo: SupplierProductCodeRepository,
         file_uploader: FileUploader,
-        open_ai_service: OpenAIService | None = None,
         supplier_id: int = DEFAULT_SUPPLIER_ID,
         target_filename: tuple[str, ...] = TARGET_FILENAME,
     ) -> None:
@@ -127,14 +112,11 @@ class PriceLoader:
         Args:
             settings: Объект настроек приложения
             supplier_codes_repo: Репозиторий для работы с данными поставщика
-            file_uploader: Загрузчик файлов в converter
-            open_ai_service: Сервис подбора групп/подгрупп через AI
             supplier_id: ID поставщика для обработки
         """
         self.settings = settings
         self.supplier_codes_repo = supplier_codes_repo
         self.file_uploader = file_uploader
-        self.open_ai_service = open_ai_service or OpenAIService()
         self.supplier_id = supplier_id
         self.target_filename = target_filename
         self._drive_service = None
@@ -950,12 +932,6 @@ class PriceLoader:
                 self._apply_processing_rules, filled_df, details
             )
 
-            # 4.1. Заполнение оставшихся групп/подгрупп через AI
-            logger.debug("Filling missing categories with AI")
-            processed_df = await self._fill_missing_categories_with_ai(
-                processed_df, supplier_data, details
-            )
-
             # 5. Сохранение результата
             output_file = self._generate_output_filename(file_path)
             logger.debug("Saving result", extra={"path": str(output_file)})
@@ -1382,188 +1358,6 @@ class PriceLoader:
 
         return result_df
 
-    # ----- Заполнение групп/подгрупп через AI -----
-
-    @staticmethod
-    def _clean_text(value: Any) -> str:
-        """Приводит значение ячейки к строке, пустые и NaN -> ''."""
-        if value is None:
-            return ""
-        if isinstance(value, str):
-            return value.strip()
-        try:
-            if pd.isna(value):
-                return ""
-        except (TypeError, ValueError):
-            pass
-        return str(value).strip()
-
-    def _build_valid_catalog(
-        self, supplier_data: pd.DataFrame
-    ) -> dict[str, list[str]]:
-        """Строит справочник валидных групп/подгрупп из БД."""
-        catalog: dict[str, set[str]] = {}
-        if (
-            "category" not in supplier_data.columns
-            or "subcategory" not in supplier_data.columns
-        ):
-            return {}
-        for _, row in supplier_data.iterrows():
-            category = self._clean_text(row.get("category"))
-            subcategory = self._clean_text(row.get("subcategory"))
-            if not category or not subcategory:
-                continue
-            catalog.setdefault(category, set()).add(subcategory)
-        return {
-            category: sorted(subcategories)
-            for category, subcategories in sorted(catalog.items())
-        }
-
-    async def _fill_missing_categories_with_ai(
-        self,
-        df: pd.DataFrame,
-        supplier_data: pd.DataFrame,
-        details: dict[str, Any],
-    ) -> pd.DataFrame:
-        """
-        Заполняет оставшиеся группы/подгруппы через AI для позиций с ценой > 0.
-
-        Валидные группы/подгруппы берутся из supplier_product_codes.
-        Вставленные значения помечаются источником: "list" (из списка) или
-        "found" (найдено/предложено моделью).
-        """
-        result_df = df.copy()
-        result_df["_group_ai_source"] = pd.Series(
-            [None] * len(result_df),
-            index=result_df.index,
-            dtype="object",
-        )
-        result_df["_subgroup_ai_source"] = pd.Series(
-            [None] * len(result_df),
-            index=result_df.index,
-            dtype="object",
-        )
-
-        catalog = self._build_valid_catalog(supplier_data)
-        details["ai_catalog_pairs"] = sum(
-            len(subcategories) for subcategories in catalog.values()
-        )
-        if not catalog:
-            logger.warning(
-                "Valid category catalog is empty, AI fill skipped",
-                extra={"supplier_id": self.supplier_id},
-            )
-            return result_df
-
-        prices = pd.to_numeric(result_df["Цена"], errors="coerce").fillna(0)
-
-        target_indices: list[Any] = []
-        requests: list[CategoryRequest] = []
-        for idx, row in result_df.iterrows():
-            price = cast("float", prices.at[idx])
-            if pd.isna(price) or price <= 0:
-                continue
-            group = self._clean_text(row.get("category"))
-            subgroup = self._clean_text(row.get("subcategory"))
-            if group and subgroup:
-                continue
-            requests.append(
-                CategoryRequest(
-                    id=len(requests),
-                    name=self._clean_text(row.get("Наименование")),
-                    article=self._clean_text(row.get("Код")) or None,
-                    current_group=group or None,
-                    current_subgroup=subgroup or None,
-                )
-            )
-            target_indices.append(idx)
-
-        details["ai_candidates"] = len(requests)
-        if not requests:
-            return result_df
-
-        try:
-            matches = await self.open_ai_service.classify_products(
-                requests, catalog
-            )
-        except Exception as error:
-            logger.exception(
-                "AI category fill failed",
-                extra={
-                    "supplier_id": self.supplier_id,
-                    "error_type": type(error).__name__,
-                    "candidate_count": len(requests),
-                },
-            )
-            details["ai_error"] = type(error).__name__
-            return result_df
-
-        group_from_list = 0
-        group_found = 0
-        subgroup_from_list = 0
-        subgroup_found = 0
-        filled_rows = 0
-
-        for idx, match in zip(target_indices, matches, strict=True):
-            row = result_df.loc[idx]
-            group = self._clean_text(row.get("category"))
-            subgroup = self._clean_text(row.get("subcategory"))
-            filled_any = False
-
-            if not group and match.group:
-                group_source = match.group_source or "found"
-                result_df.at[idx, "category"] = match.group
-                result_df.at[idx, "_group_ai_source"] = group_source
-                if group_source == "list":
-                    group_from_list += 1
-                else:
-                    group_found += 1
-                filled_any = True
-
-            if not subgroup and match.subgroup:
-                subgroup_source = match.subgroup_source or "found"
-                result_df.at[idx, "subcategory"] = match.subgroup
-                result_df.at[idx, "_subgroup_ai_source"] = subgroup_source
-                if subgroup_source == "list":
-                    subgroup_from_list += 1
-                else:
-                    subgroup_found += 1
-                filled_any = True
-
-            if filled_any:
-                filled_rows += 1
-                if "_not_fill_group" in result_df.columns:
-                    group_now = self._clean_text(result_df.at[idx, "category"])
-                    subgroup_now = self._clean_text(
-                        result_df.at[idx, "subcategory"]
-                    )
-                    if group_now and subgroup_now:
-                        result_df.at[idx, "_not_fill_group"] = False
-
-        details["ai_filled_rows"] = filled_rows
-        details["ai_group_from_list"] = group_from_list
-        details["ai_group_found"] = group_found
-        details["ai_subgroup_from_list"] = subgroup_from_list
-        details["ai_subgroup_found"] = subgroup_found
-        if "_not_fill_group" in result_df.columns:
-            details["not_fill_group_after_ai"] = int(
-                result_df["_not_fill_group"].sum()
-            )
-
-        logger.info(
-            "AI category fill completed",
-            extra={
-                "supplier_id": self.supplier_id,
-                "candidates": len(requests),
-                "filled_rows": filled_rows,
-                "group_from_list": group_from_list,
-                "group_found": group_found,
-                "subgroup_from_list": subgroup_from_list,
-                "subgroup_found": subgroup_found,
-            },
-        )
-        return result_df
-
     # ----- Генерация имени файла -----
 
     def _generate_output_filename(self, input_path: Path) -> Path:
@@ -1606,57 +1400,33 @@ class PriceLoader:
             last_column = ws.max_column
             last_column = 10
 
-            # Вставляем 5 новые колонок
-            ws.insert_cols(last_column + 1, 5)
+            # Вставляем 3 новые колонки
+            ws.insert_cols(last_column + 1, 3)
 
             # Записываем заголовки новых колонок
             group_col_letter = get_column_letter(last_column + 1)
-            group_source_col_letter = get_column_letter(last_column + 2)
-            subgroup_col_letter = get_column_letter(last_column + 3)
-            subgroup_source_col_letter = get_column_letter(last_column + 4)
-            not_fill_group_letter = get_column_letter(last_column + 5)
+            subgroup_col_letter = get_column_letter(last_column + 2)
+            not_fill_group_letter = get_column_letter(last_column + 3)
 
             ws[f"{group_col_letter}{header_row + 1}"] = "Группа товара"
-            ws[f"{group_source_col_letter}{header_row + 1}"] = (
-                "Источник группы"
-            )
             ws[f"{subgroup_col_letter}{header_row + 1}"] = "Подгруппа"
-            ws[f"{subgroup_source_col_letter}{header_row + 1}"] = (
-                "Источник подгруппы"
-            )
             ws[f"{not_fill_group_letter}{header_row + 1}"] = (
                 "Не заполнена группа"
             )
 
             # Записываем данные
-            for offset, (_, row) in enumerate(df.iterrows()):
-                excel_row = header_row + 2 + offset
+            for idx, row in df.iterrows():
+                excel_row = header_row + 2 + idx
 
-                # Записываем группу и метку источника в соседнюю ячейку
+                # Записываем группу
                 group_value = row.get("category")
-                group_source = self._clean_text(row.get("_group_ai_source"))
-                group_cell = ws[f"{group_col_letter}{excel_row}"]
                 if pd.notna(group_value):
-                    group_cell.value = group_value
-                    self._style_ai_cell(group_cell, group_source)
-                if group_source:
-                    ws[f"{group_source_col_letter}{excel_row}"] = (
-                        self._ai_source_label(group_source)
-                    )
+                    ws[f"{group_col_letter}{excel_row}"] = group_value
 
-                # Записываем подгруппу и метку источника в соседнюю ячейку
+                # Записываем подгруппу
                 subgroup_value = row.get("subcategory")
-                subgroup_source = self._clean_text(
-                    row.get("_subgroup_ai_source")
-                )
-                subgroup_cell = ws[f"{subgroup_col_letter}{excel_row}"]
                 if pd.notna(subgroup_value):
-                    subgroup_cell.value = subgroup_value
-                    self._style_ai_cell(subgroup_cell, subgroup_source)
-                if subgroup_source:
-                    ws[f"{subgroup_source_col_letter}{excel_row}"] = (
-                        self._ai_source_label(subgroup_source)
-                    )
+                    ws[f"{subgroup_col_letter}{excel_row}"] = subgroup_value
 
                 # Записываем признак заполненности
                 not_fill_group = row.get("_not_fill_group")
@@ -1682,24 +1452,6 @@ class PriceLoader:
                 },
             )
             raise
-
-    @classmethod
-    def _ai_source_label(cls, source: str) -> str:
-        """Возвращает человекочитаемую метку источника значения."""
-        return cls.AI_SOURCE_LABELS.get(source, source)
-
-    @classmethod
-    def _style_ai_cell(cls, cell: Any, source: str) -> None:
-        """Закрашивает ячейку со значением, вставленным через AI."""
-        if not source:
-            return
-        fill_color = cls.AI_SOURCE_FILLS.get(source)
-        if fill_color:
-            cell.fill = PatternFill(
-                start_color=fill_color,
-                end_color=fill_color,
-                fill_type="solid",
-            )
 
     # def _write_to_excel_with_formatting(
     #     self,
@@ -1842,7 +1594,6 @@ def get_price_loader(
         Depends(get_supplier_product_codes_repo),
     ],
     file_uploader: Annotated[FileUploader, Depends(get_file_uploader)],
-    open_ai_service: Annotated[OpenAIService, Depends(get_open_ai_service)],
     supplier_id: int = PriceLoader.DEFAULT_SUPPLIER_ID,
 ) -> PriceLoader:
     """
@@ -1851,8 +1602,6 @@ def get_price_loader(
     Args:
         settings: Настройки приложения
         supplier_codes_repo: Репозиторий данных поставщика
-        file_uploader: Загрузчик файлов в converter
-        open_ai_service: Сервис подбора групп/подгрупп через AI
         supplier_id: ID поставщика
 
     Returns:
@@ -1862,6 +1611,5 @@ def get_price_loader(
         settings=settings,
         supplier_codes_repo=supplier_codes_repo,
         file_uploader=file_uploader,
-        open_ai_service=open_ai_service,
         supplier_id=supplier_id,
     )
