@@ -41,7 +41,7 @@ from repositories.supplier_product_codes_repo import (
     get_supplier_product_codes_repo,
 )
 from schemas.converter_schemas import UploadResult
-from schemas.open_ai_schemas import CategoryRequest
+from schemas.open_ai_schemas import CategoryMatch, CategoryRequest
 from services.converter import FileUploader, get_file_uploader
 from services.open_ai_services import (
     OpenAIService,
@@ -1191,7 +1191,6 @@ class PriceLoader:
         Returns:
             DataFrame с заполненными значениями и пометками
         """
-        # Создаем копию чтобы не изменять оригинал
         result_df = df.copy()
 
         # Сначала обработаем строки с нулевой ценой
@@ -1200,59 +1199,87 @@ class PriceLoader:
         result_df.loc[zero_price_mask, subgroup_col] = ""
         result_df.loc[zero_price_mask, "_is_group"] = True
 
-        # Проходим по всем строкам
-        for i in range(len(result_df)):
-            if zero_price_mask.iloc[i]:  # пропускаем уже обработанные
+        # Векторизованный аналог поиска ближайших заполненных строк:
+        # сверху значения могут уже быть заполнены в этом проходе,
+        # снизу — используются исходные значения строк ниже.
+        count = len(result_df)
+        if count == 0:
+            return result_df
+
+        groups = result_df[group_col].tolist()
+        subgroups = result_df[subgroup_col].tolist()
+        zero_flags = zero_price_mask.tolist()
+        filled_neighbors = result_df["_filled_by_neighbors"].tolist()
+        not_fill_group = result_df["_not_fill_group"].tolist()
+
+        def is_filled(group_value: Any, subgroup_value: Any) -> bool:
+            if pd.isna(group_value) or pd.isna(subgroup_value):
+                return False
+            return bool(
+                str(group_value).strip() and str(subgroup_value).strip()
+            )
+
+        # Ближайшая заполненная строка ниже для каждой позиции
+        next_valid_below: list[int | None] = [None] * count
+        next_index: int | None = None
+        for i in range(count - 1, -1, -1):
+            next_valid_below[i] = next_index
+            if is_filled(groups[i], subgroups[i]):
+                next_index = i
+
+        last_valid_above: int | None = None
+        for i in range(count):
+            if zero_flags[i]:  # пропускаем строки с нулевой ценой
                 continue
 
-            # Проверяем, что текущая строка имеет пропуски
-            current_group = result_df.at[i, group_col]
-            current_subgroup = result_df.at[i, subgroup_col]
+            current_group = groups[i]
+            current_subgroup = subgroups[i]
 
-            # Если оба не NaN, пропускаем
-            if not pd.isna(current_group) and not pd.isna(current_subgroup):
+            if is_filled(current_group, current_subgroup):
+                last_valid_above = i
                 continue
 
-            # Ищем ближайшие заполненные строки выше
-            upper_group = upper_subgroup = None
-            for j in range(i - 1, -1, -1):
-                if not pd.isna(result_df.at[j, group_col]) and not pd.isna(
-                    result_df.at[j, subgroup_col]
-                ):
-                    upper_group = result_df.at[j, group_col]
-                    upper_subgroup = result_df.at[j, subgroup_col]
-                    break
+            upper_group = (
+                groups[last_valid_above]
+                if last_valid_above is not None
+                else None
+            )
+            upper_subgroup = (
+                subgroups[last_valid_above]
+                if last_valid_above is not None
+                else None
+            )
+            lower_index = next_valid_below[i]
+            lower_group = (
+                groups[lower_index] if lower_index is not None else None
+            )
+            lower_subgroup = (
+                subgroups[lower_index] if lower_index is not None else None
+            )
 
-            # Ищем ближайшие заполненные строки ниже
-            lower_group = lower_subgroup = None
-            for j in range(i + 1, len(result_df)):
-                if not pd.isna(result_df.at[j, group_col]) and not pd.isna(
-                    result_df.at[j, subgroup_col]
-                ):
-                    lower_group = result_df.at[j, group_col]
-                    lower_subgroup = result_df.at[j, subgroup_col]
-                    break
-
-            # Если значения сверху и снизу совпадают и не None
             if (
                 upper_group is not None
                 and lower_group is not None
+                and not pd.isna(upper_group)
+                and not pd.isna(lower_group)
                 and upper_group == lower_group
                 and upper_subgroup == lower_subgroup
             ):
-                # Заполняем пропуски
                 if pd.isna(current_group):
-                    result_df.at[i, group_col] = upper_group
-                    result_df.at[i, "_filled_by_neighbors"] = True
-                    # result_df.at[i, '_group_filled'] = True
-
+                    groups[i] = upper_group
+                    filled_neighbors[i] = True
                 if pd.isna(current_subgroup):
-                    result_df.at[i, subgroup_col] = upper_subgroup
-                    result_df.at[i, "_filled_by_neighbors"] = True
-                    # result_df.at[i, '_subgroup_filled'] = True
+                    subgroups[i] = upper_subgroup
+                    filled_neighbors[i] = True
+                if is_filled(groups[i], subgroups[i]):
+                    last_valid_above = i
             else:
-                result_df.at[i, "_not_fill_group"] = True
+                not_fill_group[i] = True
 
+        result_df[group_col] = groups
+        result_df[subgroup_col] = subgroups
+        result_df["_filled_by_neighbors"] = filled_neighbors
+        result_df["_not_fill_group"] = not_fill_group
         return result_df
 
     def _fill_by_product_name(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -1419,6 +1446,97 @@ class PriceLoader:
             for category, subcategories in sorted(catalog.items())
         }
 
+    @staticmethod
+    def _normalize_match_text(value: str) -> str:
+        """Нормализует текст для локального поиска бренда в названии."""
+        text = value.lower().replace("ё", "е")
+        text = re.sub(r"[^0-9a-zа-я]+", " ", text)
+        return " ".join(text.split())
+
+    def _build_catalog_match_index(
+        self, catalog: dict[str, list[str]]
+    ) -> tuple[
+        list[tuple[str, str, str]],
+        dict[str, tuple[str, dict[str, tuple[str, str]]]],
+    ]:
+        """Строит индекс для локального подбора из справочника."""
+        category_lookup: dict[str, tuple[str, dict[str, tuple[str, str]]]] = {}
+        brand_candidates: dict[str, tuple[str, str] | None] = {}
+        for category, subcategories in catalog.items():
+            category_norm = self._normalize_match_text(category)
+            subcategory_map: dict[str, tuple[str, str]] = {}
+            for subcategory in subcategories:
+                subcategory_norm = self._normalize_match_text(subcategory)
+                if len(subcategory_norm) < 2:
+                    continue
+                subcategory_map[subcategory_norm] = (category, subcategory)
+                existing = brand_candidates.get(subcategory_norm)
+                pair = (category, subcategory)
+                if subcategory_norm in brand_candidates:
+                    if existing != pair:
+                        brand_candidates[subcategory_norm] = None
+                else:
+                    brand_candidates[subcategory_norm] = pair
+            category_lookup[category_norm] = (category, subcategory_map)
+
+        brand_list = sorted(
+            (
+                (brand_norm, pair[0], pair[1])
+                for brand_norm, pair in brand_candidates.items()
+                if pair is not None
+            ),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
+        return brand_list, category_lookup
+
+    def _match_catalog_locally(
+        self,
+        product_name: str,
+        current_group: str,
+        current_subgroup: str,
+        brand_list: list[tuple[str, str, str]],
+        category_lookup: dict[str, tuple[str, dict[str, tuple[str, str]]]],
+    ) -> CategoryMatch | None:
+        """Подбирает пару из справочника по названию товара без AI."""
+        if current_group and current_subgroup:
+            return None
+        name_norm = self._normalize_match_text(product_name)
+        if not name_norm:
+            return None
+
+        if current_group:
+            category_entry = category_lookup.get(
+                self._normalize_match_text(current_group)
+            )
+            if category_entry is None:
+                return None
+            category_exact, subcategory_map = category_entry
+            if current_subgroup:
+                return None
+            for subcategory_norm in sorted(
+                subcategory_map, key=len, reverse=True
+            ):
+                if subcategory_norm in name_norm:
+                    _, subcategory = subcategory_map[subcategory_norm]
+                    return CategoryMatch(
+                        group=category_exact,
+                        subgroup=subcategory,
+                        group_source="list",
+                        subgroup_source="list",
+                    )
+            return None
+
+        for brand_norm, category, subcategory in brand_list:
+            if brand_norm in name_norm:
+                return CategoryMatch(
+                    group=category,
+                    subgroup=subcategory,
+                    group_source="list",
+                    subgroup_source="list",
+                )
+        return None
+
     async def _fill_missing_categories_with_ai(
         self,
         df: pd.DataFrame,
@@ -1429,8 +1547,9 @@ class PriceLoader:
         Заполняет оставшиеся группы/подгруппы через AI для позиций с ценой > 0.
 
         Валидные группы/подгруппы берутся из supplier_product_codes.
-        Вставленные значения помечаются источником: "list" (из списка) или
-        "found" (найдено/предложено моделью).
+        Сначала выполняется локальный подбор по названию из справочника,
+        затем оставшиеся позиции отправляются в AI. Вставленные значения
+        помечаются источником: "list" (из списка) или "found" (найдено).
         """
         result_df = df.copy()
         result_df["_group_ai_source"] = pd.Series(
@@ -1455,10 +1574,16 @@ class PriceLoader:
             )
             return result_df
 
+        brand_list, category_lookup = self._build_catalog_match_index(catalog)
         prices = pd.to_numeric(result_df["Цена"], errors="coerce").fillna(0)
 
         target_indices: list[Any] = []
         requests: list[CategoryRequest] = []
+        local_matches: list[tuple[Any, CategoryMatch]] = []
+        local_match_cache: dict[
+            tuple[str, str, str], CategoryMatch | None
+        ] = {}
+
         for idx, row in result_df.iterrows():
             price = cast("float", prices.at[idx])
             if pd.isna(price) or price <= 0:
@@ -1467,10 +1592,29 @@ class PriceLoader:
             subgroup = self._clean_text(row.get("subcategory"))
             if group and subgroup:
                 continue
+
+            product_name = self._clean_text(row.get("Наименование"))
+            cache_key = (product_name, group, subgroup)
+            if cache_key in local_match_cache:
+                local_match = local_match_cache[cache_key]
+            else:
+                local_match = self._match_catalog_locally(
+                    product_name,
+                    group,
+                    subgroup,
+                    brand_list,
+                    category_lookup,
+                )
+                local_match_cache[cache_key] = local_match
+
+            if local_match is not None:
+                local_matches.append((idx, local_match))
+                continue
+
             requests.append(
                 CategoryRequest(
                     id=len(requests),
-                    name=self._clean_text(row.get("Наименование")),
+                    name=product_name,
                     article=self._clean_text(row.get("Код")) or None,
                     current_group=group or None,
                     current_subgroup=subgroup or None,
@@ -1478,25 +1622,31 @@ class PriceLoader:
             )
             target_indices.append(idx)
 
-        details["ai_candidates"] = len(requests)
-        if not requests:
-            return result_df
+        details["ai_candidates"] = len(local_matches) + len(requests)
+        details["ai_local_matched"] = len(local_matches)
+        details["ai_requested"] = len(requests)
 
-        try:
-            matches = await self.open_ai_service.classify_products(
-                requests, catalog
-            )
-        except Exception as error:
-            logger.exception(
-                "AI category fill failed",
-                extra={
-                    "supplier_id": self.supplier_id,
-                    "error_type": type(error).__name__,
-                    "candidate_count": len(requests),
-                },
-            )
-            details["ai_error"] = type(error).__name__
-            return result_df
+        ai_matches: list[CategoryMatch] = []
+        if requests:
+            try:
+                ai_matches = await self.open_ai_service.classify_products(
+                    requests, catalog
+                )
+            except Exception as error:
+                logger.exception(
+                    "AI category fill failed",
+                    extra={
+                        "supplier_id": self.supplier_id,
+                        "error_type": type(error).__name__,
+                        "candidate_count": len(requests),
+                    },
+                )
+                details["ai_error"] = type(error).__name__
+
+        matches_to_apply: list[tuple[Any, CategoryMatch]] = [
+            *local_matches,
+            *zip(target_indices, ai_matches, strict=False),
+        ]
 
         group_from_list = 0
         group_found = 0
@@ -1504,7 +1654,7 @@ class PriceLoader:
         subgroup_found = 0
         filled_rows = 0
 
-        for idx, match in zip(target_indices, matches, strict=True):
+        for idx, match in matches_to_apply:
             row = result_df.loc[idx]
             group = self._clean_text(row.get("category"))
             subgroup = self._clean_text(row.get("subcategory"))
@@ -1546,15 +1696,21 @@ class PriceLoader:
         details["ai_subgroup_from_list"] = subgroup_from_list
         details["ai_subgroup_found"] = subgroup_found
         if "_not_fill_group" in result_df.columns:
-            details["not_fill_group_after_ai"] = int(
-                result_df["_not_fill_group"].sum()
+            not_fill_after = int(result_df["_not_fill_group"].sum())
+            details["not_fill_group_before_ai"] = details.get(
+                "not_fill_group", not_fill_after
             )
+            details["not_fill_group_after_ai"] = not_fill_after
+            details["not_fill_group"] = not_fill_after
 
         logger.info(
             "AI category fill completed",
             extra={
                 "supplier_id": self.supplier_id,
-                "candidates": len(requests),
+                "candidates": details["ai_candidates"],
+                "local_matched": len(local_matches),
+                "ai_requested": len(requests),
+                "ai_received": len(ai_matches),
                 "filled_rows": filled_rows,
                 "group_from_list": group_from_list,
                 "group_found": group_found,
