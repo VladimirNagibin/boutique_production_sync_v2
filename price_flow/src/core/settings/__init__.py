@@ -13,6 +13,7 @@ from common.exceptions.settings import (
 from common.settings import discover_env_file, load_prefixed_settings
 
 # from core.logger import get_logger
+from .ai import AISettings
 from .auth import SECRET_KEY_MIN_LENGTH, AuthSettings
 from .base import AppSettings, SeqSettings
 from .database import (
@@ -86,6 +87,12 @@ class Settings(BaseSettings):
     )
     price: PriceSettings = Field(
         default_factory=PriceSettings, description="Настройки прайсов"
+    )
+    ai: AISettings = Field(
+        default_factory=lambda: load_prefixed_settings(
+            AISettings, discover_env_file(".env.price_flow")
+        ),
+        description="Настройки AI",
     )
 
     # # ----- AI/ML -----
@@ -240,6 +247,7 @@ settings: Final[Settings] = _load_settings()
 
 # ===== Экспортируемые объекты =====
 __all__ = [
+    "AISettings",
     "AppSettings",
     "AuthSettings",
     # "Bitrix24Settings",

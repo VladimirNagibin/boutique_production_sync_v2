@@ -4,15 +4,20 @@ FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS base
 COPY common/ /app/src/common/
 
 WORKDIR /app
-COPY ./price_flow/pyproject.toml ./price_flow/uv.lock ./
+
+# Dockerfile использует общий workspace-lock из корня репозитория
+COPY pyproject.toml uv.lock ./
+COPY common/pyproject.toml ./common/pyproject.toml
+COPY common/ ./common/
+COPY ./price_flow/pyproject.toml ./price_flow/pyproject.toml
 
 # ---- Продакшен-зависимости (без dev) ----
 FROM base AS prod-deps
-RUN uv sync --frozen --no-cache --no-dev
+RUN uv sync --frozen --no-cache --no-dev --package price-flow
 
 # ---- Dev-зависимости (все, включая инструменты) ----
 FROM base AS dev-deps
-RUN uv sync --frozen --no-cache --all-extras --group dev
+RUN uv sync --frozen --no-cache --all-extras --group dev --package price-flow
 
 # ---- Финальный образ для продакшена ----
 FROM python:3.13-slim-bookworm AS production
@@ -62,6 +67,7 @@ COPY --from=dev-deps /app/.venv /app/.venv
 
 # Копируем исходный код (можно переопределить volume для монтирования)
 COPY price_flow/src/ ./src/
+COPY common/ ./src/common/
 
 ENV PYTHONPATH="/app/src:/app/src/common" \
     PYTHONUNBUFFERED=1 \
